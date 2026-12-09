@@ -7,7 +7,7 @@ to editable Word (`.docx`) with native OMML math and live fields; see
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased — a real paper, end to end (arXiv:2405.06394)
+## 1.3.0 — a real paper, end to end (arXiv:2405.06394)
 
 An ICLR-style paper converted with 98% of its formulas native (3 of 195 fell
 back without the optional MathML package), 14 warnings, and every citation
