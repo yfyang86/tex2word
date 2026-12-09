@@ -100,7 +100,8 @@ def test_bibliography_inside_a_size_group_is_found(tmp_path):
         tmp_path, "authoryear",
         "{\\small\n\\bibliographystyle{plainnat}\n\\bibliography{refs}\n}",
     )
-    assert "(Knuth, 1984)" in text
+    # natbib's preset for plainnat: square brackets (verified with pdflatex)
+    assert "[Knuth, 1984]" in text
     assert "The TeXbook" in text  # the reference list is there
 
 

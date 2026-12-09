@@ -10,7 +10,7 @@ unconvertible math as raw TeX.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 
 from . import symbols as S
 
@@ -36,6 +36,7 @@ class Lit:
     upright: bool = False
     bold: bool = False
     script: str | None = None  # OMML m:scr: script/double-struck/fraktur/...
+    color: str | None = None  # RRGGBB (\textcolor / \color inside math)
 
 
 @dataclass
@@ -461,6 +462,8 @@ class _Parser:
             return Lit(c)  # italic by default in Word math
         if c == "-":
             return Lit(MINUS, upright=True)  # TeX sets `-` in math as U+2212
+        if c == "~":
+            return Lit(" ", upright=True)  # a tie is a space, in math too
         return Lit(c, upright=True)
 
     def parse_command(self, name: str) -> MNode:  # noqa: C901 - dispatch table
@@ -557,6 +560,20 @@ class _Parser:
             return Lit("")  # styling hints we currently ignore
         if name in ("nonumber", "notag", "qedhere"):
             return Lit("")  # numbering/QED-placement hints: drop in the body
+        if name in ("/", "normalcolor", "allowbreak", "nobreak", "relax"):
+            return Lit("")  # italic correction, break hints: nothing to print
+        if name in ("textcolor", "mathcolor", "color"):
+            model = _row_text(self._parse_optional()) if self._peek() == ("char", "[") else None
+            hexval = resolve_color(_row_text(self.parse_group()), model)
+            # \textcolor{c}{body}; \color{c} colours the rest of its group
+            body = self.parse_row() if name == "color" else self.parse_group()
+            return _styled(body, color=hexval) if hexval else Group(body)
+        if name in ("colorbox", "fcolorbox"):  # box backgrounds have no OMML form
+            for _ in range(2 if name == "fcolorbox" else 1):
+                if self._peek() == ("char", "["):
+                    self._parse_optional()
+                self.parse_group()
+            return self.parse_group_as_group()
         if name in ("hline", "toprule", "midrule", "bottomrule", "hdashline"):
             return Lit("")  # array/table rules: no OMML equivalent, drop them
         if name in ("cline", "cmidrule", "noalign"):
@@ -726,12 +743,22 @@ class _Parser:
 
 
 def _styled(
-    row: Row, *, upright: bool = False, bold: bool = False, script: str | None = None
+    row: Row, *, upright: bool = False, bold: bool = False, script: str | None = None,
+    color: str | None = None,
 ) -> MNode:
     """Apply styling to every Lit leaf in a parsed group."""
     for item in row.items:
-        _apply_style(item, upright=upright, bold=bold, script=script)
+        _apply_style(item, upright=upright, bold=bold, script=script, color=color)
     return Group(_merge_lits(row))
+
+
+def resolve_color(spec: str, model: str | None = None) -> str | None:
+    """An xcolor specification -> RRGGBB (base names, ``!`` mixes, models).
+    Colours a document defines itself arrive as ``[HTML]{RRGGBB}``: the
+    front-end rewrites them before the math reaches this module."""
+    from ..frontend.colors import ColorTable
+
+    return ColorTable().resolve(spec.replace(MINUS, "-"), model or None)
 
 
 def _merge_lits(row: Row) -> Row:
@@ -743,10 +770,11 @@ def _merge_lits(row: Row) -> Row:
         prev = out[-1] if out else None
         if (
             isinstance(node, Lit) and isinstance(prev, Lit) and prev.text
-            and (prev.upright, prev.bold, prev.script)
-            == (node.upright, node.bold, node.script)
+            and (prev.upright, prev.bold, prev.script, prev.color)
+            == (node.upright, node.bold, node.script, node.color)
         ):
-            out[-1] = Lit(prev.text + node.text, prev.upright, prev.bold, prev.script)
+            out[-1] = Lit(prev.text + node.text, prev.upright, prev.bold, prev.script,
+                          prev.color)
             continue
         out.append(node)
     return Row(out)
@@ -762,7 +790,11 @@ def _text_hyphens(row: Row) -> None:
             _text_hyphens(item)
 
 
-def _apply_style(node: MNode, *, upright: bool, bold: bool, script: str | None) -> None:
+def _apply_style(node: object, *, upright: bool, bold: bool, script: str | None,
+                 color: str | None = None) -> None:
+    """Style every leaf below ``node``: a font or colour command reaches the
+    letters in sub/superscripts, fractions, roots and delimiters too
+    (``\\mathbf{x_{T+1}}`` is bold throughout)."""
     if isinstance(node, Lit):
         if upright:
             node.upright = True
@@ -770,12 +802,16 @@ def _apply_style(node: MNode, *, upright: bool, bold: bool, script: str | None) 
             node.bold = True
         if script:
             node.script = script
-    elif isinstance(node, Group):
-        for item in node.row.items:
-            _apply_style(item, upright=upright, bold=bold, script=script)
-    elif isinstance(node, Row):
-        for item in node.items:
-            _apply_style(item, upright=upright, bold=bold, script=script)
+        if color and node.color is None:  # an inner \textcolor wins
+            node.color = color
+    elif isinstance(node, list):
+        for item in node:
+            _apply_style(item, upright=upright, bold=bold, script=script, color=color)
+    elif is_dataclass(node):
+        for f in fields(node):
+            child = getattr(node, f.name)
+            if isinstance(child, list) or is_dataclass(child):
+                _apply_style(child, upright=upright, bold=bold, script=script, color=color)
 
 
 def _flatten(row: Row) -> MNode:
@@ -852,7 +888,10 @@ def _attach_nary_bodies(row: Row) -> None:
     while i < len(items):
         node = items[i]
         i += 1
-        if isinstance(node, Nary) and node.body is None:
+        _attach_in_children(node)
+        # ``{\\sum_{i}} e_i``: the braces end at the operator, its operand follows
+        target = _trailing_nary(node)
+        if target is not None:
             body: list[MNode] = []
             depth = 0  # bare brackets are separate leaves: break only outside them
             while i < len(items):
@@ -871,10 +910,16 @@ def _attach_nary_bodies(row: Row) -> None:
             if body:
                 inner = Row(body)
                 _attach_nary_bodies(inner)  # nested sums
-                node.body = inner
-        _attach_in_children(node)
+                target.body = inner
         out.append(node)
     row.items = out
+
+
+def _trailing_nary(node: MNode) -> Nary | None:
+    """The operand-less n-ary operator ``node`` is, or ends with."""
+    while isinstance(node, Group) and node.row.items:
+        node = node.row.items[-1]
+    return node if isinstance(node, Nary) and node.body is None else None
 
 
 def _attach_in_children(node: MNode) -> None:

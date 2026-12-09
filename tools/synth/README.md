@@ -88,6 +88,13 @@ compilation is off unless you pass `--tikz`.
   (a few seconds). With `T2W_SYNTH_FULL=1` it runs every probe.
 - The `synthetic-probes` CI job runs the full `verify` and uploads the triage
   report as an artifact.
+- `tests/test_arxiv_corpus.py` runs 124 probes that
+  [texprobe](https://github.com/yfyang86/texprobe) generated from a real
+  paper (arXiv:2405.06394, prose replaced by placeholders). Each must convert
+  with no finding and contain every word of the PDF LaTeX made from it;
+  the PDF text is stored next to the source in `tests/corpus_arxiv/`, so the
+  test needs no TeX installation. Regenerate the corpus with
+  `texprobe synth --arxiv ID`, not by hand.
 
 ## Adding probes
 

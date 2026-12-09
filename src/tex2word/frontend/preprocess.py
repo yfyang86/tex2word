@@ -595,6 +595,7 @@ def preprocess(source: str, base_dir: str = ".") -> str:
     # \iffalse blocks, \newif switches, \ifdefined, \ifthenelse, etoolbox
     # toggles, \IfFileExists, \@ifpackageloaded: keep the branch TeX would take
     source = resolve_conditionals(source, base_dir)
+    source = _font_selection(source)  # \usefont{..}{..}{b}{n} -> \bfseries
     source = _document_hooks(source)  # \AtBeginDocument / \AtEndDocument content
     source = inline_listing_files(source, base_dir)
     source = _rewrite_mathoperators(source)
@@ -603,6 +604,48 @@ def preprocess(source: str, base_dir: str = ".") -> str:
     source = _LSTINLINE_DELIM_RE.sub(lambda m: r"\verb" + m.group(1), source)
     source = _CMIDRULE_TRIM_RE.sub(r"\1", source)
     return normalize_listing_envs(source)
+
+
+_USEFONT_RE = re.compile(
+    r"\\usefont\s*\{[^{}]*\}\s*\{[^{}]*\}\s*\{([^{}]*)\}\s*\{([^{}]*)\}"
+    r"|\\fontseries\s*\{([^{}]*)\}|\\fontshape\s*\{([^{}]*)\}|\\fontencoding\s*\{[^{}]*\}")
+
+
+def _font_selection(source: str) -> str:
+    r"""NFSS font selection as the declarations the converter styles text by:
+    ``\usefont{enc}{family}{series}{shape}``, ``\fontseries{b}`` and
+    ``\fontshape{it}`` become ``\bfseries``/``\itshape``/``\scshape`` (medium
+    upright becomes ``\normalfont``); encodings and families are dropped."""
+    if "\\usefont" not in source and "\\fontse" not in source and "\\fontsh" not in source \
+            and "\\fontenc" not in source:
+        return source
+
+    def decl(series: str | None, shape: str | None) -> str:
+        out = ""
+        if series is not None:
+            out += "\\bfseries" if series.strip().startswith(("b", "sb", "eb", "ub")) \
+                else "\\mdseries"
+        if shape is not None:
+            out += {"it": "\\itshape", "sl": "\\itshape", "sc": "\\scshape"}.get(
+                shape.strip(), "\\upshape")
+        return out
+
+    def repl(m: re.Match[str]) -> str:
+        if m.group(0).startswith("\\usefont"):
+            text = decl(m.group(1), m.group(2))
+            if text == "\\mdseries\\upshape":
+                text = "\\normalfont"
+        elif m.group(0).startswith("\\fontseries"):
+            text = decl(m.group(3), None)
+        elif m.group(0).startswith("\\fontshape"):
+            text = decl(None, m.group(4))
+        else:
+            return ""
+        # a declaration must not glue onto the letters that follow it
+        nxt = m.string[m.end():m.end() + 1]
+        return text + (" " if nxt.isalpha() else "")
+
+    return _USEFONT_RE.sub(repl, source)
 
 
 _HOOK_RE = re.compile(r"\\(AtBeginDocument|AtEndDocument)\s*\{")

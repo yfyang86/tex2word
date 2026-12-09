@@ -91,6 +91,10 @@ ACCENTS: dict[str, str] = {
     # wide arrow accents (over-arrows for vectors/segments)
     "overrightarrow": "⃗", "overleftarrow": "⃖", "overleftrightarrow": "⃡",
     "widearc": "⃐", "overparen": "⃔",
+    # amsmath's capitalised accents (stackable; same glyphs), dddot/ddddot
+    "Hat": "̂", "Tilde": "̃", "Bar": "̄", "Vec": "⃗", "Dot": "̇", "Ddot": "̈",
+    "Acute": "́", "Grave": "̀", "Check": "̌", "Breve": "̆",
+    "dddot": "⃛", "ddddot": "⃜",
 }
 
 # Upright multi-letter function names (set with m:nor in their run properties).

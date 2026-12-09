@@ -26,6 +26,7 @@ from pylatexenc.latexwalker import (
 from pylatexenc.macrospec import EnvironmentSpec, MacroSpec
 
 from .. import ir
+from ..bib.render import CitePunct
 from ..report import ConversionReport
 from . import siunitx
 from .colors import ColorTable
@@ -33,7 +34,12 @@ from .counters import resolve_counters
 from .frontmatter import FRONT_MATTER, FrontMatterMixin, preamble_calls
 from .frontmatter import SPECS as _FRONT_SPECS
 from .macros import expand_macros, local_package_sources
-from .preprocess import normalize_spacing_and_icons, preprocess, replace_inline_tikz
+from .preprocess import (
+    normalize_spacing_and_icons,
+    preprocess,
+    replace_inline_tikz,
+    strip_comments,
+)
 
 # --------------------------------------------------------------------------- #
 # Static maps
@@ -116,12 +122,12 @@ _OPAQUE_ENVS = {
 
 _CITE_MODES = {
     "cite": "paren", "citep": "paren", "Citep": "paren", "parencite": "paren",
-    "citealp": "paren", "footcite": "foot", "smartcite": "paren",
+    "citealp": "alp", "Citealp": "alp", "footcite": "foot", "smartcite": "paren",
     "autocite": "paren", "Autocite": "paren", "Parencite": "paren", "Cite": "paren",
-    "citet": "text", "Citet": "text", "textcite": "text", "citealt": "text",
-    "Textcite": "text",
+    "citet": "text", "Citet": "text", "textcite": "text", "citealt": "alt",
+    "Citealt": "alt", "Textcite": "text",
     "citeauthor": "author", "Citeauthor": "author", "citeyear": "year",
-    "citeyearpar": "year", "citenum": "num", "citenumber": "num",
+    "citeyearpar": "yearpar", "citenum": "num", "citenumber": "num",
 }
 
 _REF_KINDS = {
@@ -178,7 +184,7 @@ _TEXT_SYMBOLS = {
     "&": "&", "_": "_", "#": "#", "$": "$", "{": "{", "}": "}",
     " ": " ", ",": " ", ";": " ", ":": " ", "!": "", "@": "",
     # \quad = 1em, \qquad = 2em: em spaces, so "A \quad B" stays visibly apart
-    "quad": " ", "qquad": "  ", "hfill": " ", "newline": "\n",
+    "quad": " ", "qquad": "  ", "hfill": " ", "hfil": " ", "newline": "\n",
     # \xspace re-inserts the space pylatexenc gobbles after a control word,
     # so adjacent words don't fuse ("Cache\\xspace Practical").
     "xspace": " ",
@@ -262,6 +268,7 @@ _IGNORE_MACROS = {
     "bigskip", "medskip", "smallskip", "indent", "par", "protect",
     "displaystyle", "unskip", "ignorespaces", "leavevmode",
     "/",  # italic correction -> no output
+    "hss", "vss", "hfilneg", "vfil", "vfilneg",  # glue with nothing to print
     "sloppy", "fussy", "raggedright", "raggedleft", "flushbottom",
     "samepage", "frenchspacing", "boldmath", "unboldmath",
     "selectfont", "rmfamily", "sffamily", "normalfont", "floatbarrier",
@@ -729,6 +736,9 @@ class _Builder(FrontMatterMixin):
         self._fm_init()
         self.bib_files: list[str] = []
         self.bib_style: str = "plain"
+        #: natbib punctuation and options (set from the preamble before the
+        #: bibliography is resolved)
+        self.cite_punct = CitePunct()
         self.bibstyle_set: bool = False  # an explicit \bibliographystyle was seen
         self.thebib_items: dict[str, ir.CSLItem] = {}
         self.colors = ColorTable()
@@ -965,8 +975,12 @@ class _Builder(FrontMatterMixin):
             key = _chars_of(_group_nodes(node))
             keys = [k.strip() for k in key.split(",") if k.strip()]
             prefix, suffix = self._cite_locators(node)
+            # natbib: \cite is textual only when it has no optional argument
+            noted = any(isinstance(a, LatexGroupNode) and a.delimiters == ("[", "]")
+                        for a in (node.nodeargd.argnlist if node.nodeargd else []))
             out.append(
-                ir.Cite(keys, _CITE_MODES[name], prefix=prefix, suffix=suffix)  # type: ignore[arg-type]
+                ir.Cite(keys, _CITE_MODES[name], prefix=prefix, suffix=suffix,  # type: ignore[arg-type]
+                        bare=name == "cite" and not noted, full=_has_star(node))
             )
             return
         if name == "label":
@@ -1084,6 +1098,14 @@ class _Builder(FrontMatterMixin):
             groups = _brace_groups(node)
             for g in groups:
                 out.extend(self.inlines(g))
+            return
+        if name in ("section", "subsection", "subsubsection", "paragraph", "subparagraph"):
+            # a heading where only inline content can go (a \parbox, a box
+            # title, a note): LaTeX prints its title there, in bold
+            title = self.inlines(_group_nodes(node))
+            if title:
+                out.append(ir.Emphasis(title, "bold"))
+                out.append(ir.Text(" "))
             return
         if name == "ensuremath":  # \ensuremath{x} -> inline math
             out.append(ir.Math(_latex_of(_group_nodes(node))))
@@ -1907,6 +1929,10 @@ class _Builder(FrontMatterMixin):
         # panels: one entry per top-level \includegraphics (plus a possible
         # leading caption-only entry), each [image, caption, label, numbered].
         panels: list[list] = []
+        self._caption_panel = None
+        self._figure_captions = sum(
+            1 for m in _walk_macros(node.nodelist) if m.macroname in ("caption", "captionof"))
+        self._captions_seen = 0
         self._collect_figure_parts(node.nodelist, fig, top=True, panels=panels)
         img_panels = [p for p in panels if p[0] is not None]
         if fig.subfigures or len(img_panels) <= 1:
@@ -1915,6 +1941,13 @@ class _Builder(FrontMatterMixin):
                 # (tcolorboxes, minipage text, a tabular, a listing, …). Render
                 # that content above the caption instead of dropping it.
                 fig.blocks = self._figure_body_blocks(node.nodelist)
+            elif (fig.image is not None and not fig.subfigures
+                  and not _has_opaque_env(fig.source) and _has_body_content(node.nodelist)):
+                # a graphic *and* other content (equations or a table beside
+                # the image): keep all of it, the image in its place
+                blocks = self._figure_body_blocks(node.nodelist)
+                if blocks:
+                    fig.blocks, fig.image = blocks, None
             if fig.image is None and not fig.subfigures and not fig.blocks:
                 if _has_opaque_env(fig.source):
                     # a drawing: the writer compiles it, and warns (with the
@@ -2091,23 +2124,44 @@ class _Builder(FrontMatterMixin):
                     fig.image = img
                     if panels is not None:
                         panels.append([img, None, None, True])
+                        self._caption_panel = None
                 elif child.macroname in ("caption", "captionof"):
                     cap = self.inlines(_group_nodes(child))
                     numbered = not _has_star(child)
                     fig.caption = cap
                     fig.caption_numbered = numbered
                     if panels is not None:
-                        if panels and panels[-1][1] is None:
-                            panels[-1][1] = cap
-                            panels[-1][3] = numbered
-                        else:
-                            panels.append([None, cap, None, numbered])
+                        # the caption's panel: the image right above it, or --
+                        # images in one table row, captions in the next -- the
+                        # first image of that run still without a caption
+                        k = len(panels)
+                        while k and panels[k - 1][1] is None and panels[k - 1][0] is not None:
+                            k -= 1
+                        run = len(panels) - k
+                        target = (panels[k] if run >= 2 and self._captions_after(child) >= 2
+                                  else panels[-1] if run else None)
+                        if target is None:
+                            target = [None, None, None, numbered]
+                            panels.append(target)
+                        target[1], target[3] = cap, numbered
+                        self._caption_panel = target
                 elif child.macroname == "label":
                     lab = _chars_of(_group_nodes(child))
                     if fig.label is None:
                         fig.label = lab
                     if panels is not None and panels:
-                        panels[-1][2] = lab
+                        target = self._caption_panel if self._caption_panel is not None \
+                            else panels[-1]
+                        target[2] = lab
+
+    _caption_panel: list | None = None
+    _figure_captions = 0
+    _captions_seen = 0
+
+    def _captions_after(self, _caption: LatexMacroNode) -> int:
+        """Captions of the current figure from this one on (this one included)."""
+        self._captions_seen += 1
+        return self._figure_captions - self._captions_seen + 1
 
     def _subfigure_from_env(self, node: LatexEnvironmentNode) -> ir.SubFigure:
         sub = ir.SubFigure(image=None)
@@ -2704,7 +2758,7 @@ def _format_numeric_cells(rows: list[ir.TableRow], columns: set[int]) -> None:
 
 
 def _colspec_columns(spec: str) -> list[tuple[str, str, float | None]]:
-    """The columns of a tabular spec as ``(type, alignment, EMU width or None)``.
+    r"""The columns of a tabular spec as ``(type, alignment, EMU width or None)``.
 
     ``type`` is the column letter (``l``, ``p``, ``X``, ``S``, ...). ``@{..}``,
     ``!{..}``, ``<{..}`` and option brackets are skipped (their contents are
@@ -3246,15 +3300,17 @@ def _build_context(
             MacroSpec("hyperref", "[{"),
             MacroSpec("multicolumn", "{{{"),
             MacroSpec("multirow", "{{{"),
-            MacroSpec("citep", "[[{"),
-            MacroSpec("citet", "[[{"),
-            MacroSpec("Citep", "[[{"),
-            MacroSpec("Citet", "[[{"),
-            MacroSpec("citealp", "[[{"),
-            MacroSpec("citealt", "[[{"),
-            MacroSpec("citeauthor", "[[{"),
-            MacroSpec("Citeauthor", "[[{"),
+            MacroSpec("citep", "*[[{"),
+            MacroSpec("citet", "*[[{"),
+            MacroSpec("Citep", "*[[{"),
+            MacroSpec("Citet", "*[[{"),
+            MacroSpec("citealp", "*[[{"),
+            MacroSpec("citealt", "*[[{"),
+            MacroSpec("citeauthor", "*[[{"),
+            MacroSpec("Citeauthor", "*[[{"),
             MacroSpec("citeyear", "[[{"),
+            MacroSpec("Citealp", "*[[{"),
+            MacroSpec("Citealt", "*[[{"),
             MacroSpec("citeyearpar", "[[{"),
             MacroSpec("citenum", "[[{"),
             MacroSpec("smartcite", "[[{"),
@@ -3554,6 +3610,45 @@ _DEFINECOLOR_RE = re.compile(
 _COLORLET_RE = re.compile(r"\\colorlet\s*\{([^}]*)\}\s*\{([^}]*)\}")
 
 
+_BODY_ENVS = ("tabular", "tabularx", "tabulary", "array", "itemize", "enumerate", "description",
+              "verbatim", "lstlisting", "minted", "algorithmic", "quote")
+
+
+def _has_body_content(nodes: list) -> bool:
+    """A figure body holds content of its own besides graphics and the
+    caption: display math, a table, a list, a listing."""
+    for n in nodes:
+        if isinstance(n, LatexEnvironmentNode):
+            base = n.environmentname.rstrip("*")
+            if base in _MATH_ENVS or base in _BODY_ENVS:
+                return True
+            if _has_body_content(n.nodelist or []):
+                return True
+        elif isinstance(n, LatexMathNode):
+            if n.displaytype == "display":
+                return True
+        elif isinstance(n, LatexGroupNode) and _has_body_content(n.nodelist or []):
+            return True
+    return False
+
+
+_MATH_COLOUR_RE = re.compile(r"\\(textcolor|mathcolor|color|colorbox)\s*\{([^{}]*)\}")
+
+
+def _resolve_math_colours(doc: ir.Document, table: ColorTable) -> None:
+    """Rewrite colour names inside formulas to ``[HTML]{RRGGBB}``: the math
+    engine knows xcolor's own names, not the ones this document defines."""
+    def fix(latex: str) -> str:
+        def one(m: re.Match[str]) -> str:
+            hexval = table.resolve(m.group(2))
+            return f"\\{m.group(1)}[HTML]{{{hexval}}}" if hexval else m.group(0)
+        return _MATH_COLOUR_RE.sub(one, latex)
+
+    for node in ir.iter_nodes(doc):
+        if isinstance(node, (ir.Math, ir.MathBlock)) and "color" in node.latex:
+            node.latex = fix(node.latex)
+
+
 def _collect_color_defs(source: str, table: ColorTable) -> None:
     for m in _DEFINECOLOR_RE.finditer(source):
         table.define(m.group(1), m.group(2), m.group(3))
@@ -3660,6 +3755,73 @@ def _detect_columns(source: str) -> int:
     return cols
 
 
+_CAPTION_OPEN_RE = re.compile(
+    r"\\(?:sub)?caption(?:of\s*\{[^{}]*\}|box)?\*?\s*(?:\[(?:[^\[\]{}]|\{[^{}]*\})*\]\s*)?\{")
+_LABEL_IN_CAPTION_RE = re.compile(r"\\label\s*\{([^{}]*)\}[ \t]*")
+
+
+def _hoist_caption_labels(text: str) -> str:
+    """``\\caption{\\label{x} Text}`` -> ``\\caption{Text}\\label{x}``. A label
+    written inside its caption names that float, exactly like one written
+    after it; moved out, every float handles it the same way."""
+    if "\\label" not in text:
+        return text
+    from .frontmatter import _balanced_end
+
+    out: list[str] = []
+    pos = 0
+    for m in _CAPTION_OPEN_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        end = _balanced_end(text, m.end() - 1, "{", "}")
+        if end is None:
+            continue
+        inner = text[m.end():end]
+        labels = _LABEL_IN_CAPTION_RE.findall(inner)
+        if not labels:
+            continue
+        out.append(text[pos:m.end()] + _LABEL_IN_CAPTION_RE.sub("", inner).lstrip() + "}")
+        out.extend(f"\\label{{{lab}}}" for lab in labels)
+        pos = end + 1
+    out.append(text[pos:])
+    return "".join(out)
+
+
+_AT_META_RE = re.compile(r"\\@(title|author|date)(?![A-Za-z@])")
+
+
+def _saved_front_matter(body: str, preamble: str) -> str:
+    """``\\@title`` / ``\\@author`` / ``\\@date`` in the body (often reached through
+    a ``\\let\\mytitle\\@title`` in the preamble): what ``\\title{...}`` stored,
+    without its ``\\thanks`` notes."""
+    if not _AT_META_RE.search(body):
+        return body
+    from .frontmatter import _balanced_end
+
+    def stored(name: str) -> str | None:
+        text = preamble + body
+        found = list(re.finditer(r"\\" + name + r"\s*(?:\[[^\]]*\])?\s*\{", text))
+        m = found[-1] if found else None  # the last declaration wins
+        if m is None:
+            return "\\today" if name == "date" else None
+        end = _balanced_end(text, m.end() - 1, "{", "}")
+        if end is None:
+            return None
+        value = text[m.end():end]
+        while True:
+            t = re.search(r"\\(?:thanks|footnote)\s*\{", value)
+            t_end = _balanced_end(value, t.end() - 1, "{", "}") if t else None
+            if t is None or t_end is None:
+                return value
+            value = value[:t.start()] + value[t_end + 1:]
+
+    def one(m: re.Match[str]) -> str:
+        value = stored(m.group(1))
+        return m.group(0) if value is None else "{" + value + "}"
+
+    return _AT_META_RE.sub(one, body)
+
+
 def parse_document(
     source: str, base_dir: str = ".", csl_path: str | None = None
 ) -> tuple[ir.Document, ConversionReport]:
@@ -3676,7 +3838,9 @@ def parse_document(
     expanded = resolve_counters(expanded)  # \newcounter values: \arabic{c}, \thec, ...
     # after expansion, so macro-generated \vskip/\faX are cleaned up too
     expanded = normalize_spacing_and_icons(expanded)
+    expanded = _hoist_caption_labels(expanded)
     body, preamble = _split_document(expanded)
+    body = _saved_front_matter(body, preamble)
     # \newtheorem declarations may live in a \usepackage'd local .sty (e.g. a
     # paper's MyPreamble.sty), which macro expansion harvests but doesn't inline;
     # scan those sources too so the theorem environments are recognised.
@@ -3724,15 +3888,17 @@ def parse_document(
                       cref=_cleveref_setup(preamble))
 
     _fill_meta_from_preamble(doc, preamble, ctx, report, builder)
+    _resolve_math_colours(doc, builder.colors)
     # LaTeX's \maketitle defaults an omitted \date to \today; mirror that when a
     # title is present but no \date was given (an explicit \date{} stays empty).
-    if builder.doc_class in _NO_DATE_CLASSES:
+    if builder.doc_class in _NO_DATE_CLASSES or _style_prints_no_date(expanded, base_dir):
         doc.meta.date = None  # their \maketitle never prints \date
     elif (doc.meta.date is None and doc.meta.title
           and builder.doc_class not in ("moderncv", *_NO_DEFAULT_DATE_CLASSES)):
         doc.meta.date = _default_date(source, builder)
     _collect_bib_resources(preamble, builder)  # biblatex \addbibresource (preamble)
     _detect_bib_style(preamble, builder)        # biblatex/natbib author-year option
+    builder.cite_punct = _natbib_setup(expanded, base_dir)  # natbib options, \bibpunct
     if doc.meta.language is None:
         doc.meta.language = _detect_language(preamble)  # babel/polyglossia -> BCP-47
     doc.meta.abstract_name, doc.meta.abstract_form = _abstract_heading(
@@ -3837,6 +4003,185 @@ def _detect_bib_style(preamble: str, builder: _Builder) -> None:
         builder.bib_style = "author-year"
 
 
+#: conference style packages whose \maketitle prints no date
+_NO_DATE_STYLES = re.compile(
+    r"^(iclr\d*_conference|icml\d*|neurips_?\d*|nips_?\d*|aaai\d*|acl\d*|emnlp\d*|naacl\d*|"
+    r"eacl\d*|coling\d*|colm\d*_conference|tmlr|cvpr|iccv|eccv|wacv|ijcai\d*|aistats\d*|"
+    r"uai\d*|corl_?\d*|collas\d*_conference|interspeech|spconf)$")
+
+
+def _style_prints_no_date(source: str, base_dir: str) -> bool:
+    """A conference style that replaces ``\\maketitle`` with one that has no
+    date line: a known style package, or a local ``.sty``/``.cls`` that defines
+    ``\\maketitle`` and never uses ``\\@date``."""
+    names: list[str] = []
+    for m in _USEPACKAGE_RE.finditer(source):
+        names.extend(n.strip() for n in m.group(2).split(","))
+    cls = re.search(r"\\documentclass\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}", source)
+    files = [n + ".sty" for n in names] + ([cls.group(1).strip() + ".cls"] if cls else [])
+    if any(_NO_DATE_STYLES.match(n) for n in names):
+        return True
+    for name in files:
+        path = os.path.join(base_dir, name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = strip_comments(fh.read())
+        except OSError:
+            continue
+        if re.search(r"\\(?:re)?(?:def|newcommand|renewcommand)\s*\{?\\@?maketitle\b", text) \
+                and "\\@date" not in text:
+            return True
+    return False
+
+
+#: style packages that load natbib themselves
+_NATBIB_STYLES = re.compile(
+    r"^(iclr\d*_conference|icml\d*|neurips_?\d*|nips_?\d*|jmlr\d*|tmlr|aaai\d*|acl\d*|"
+    r"emnlp\d*|naacl\d*|coling\d*|colm\d*_conference|aistats\d*|uai\d*|collas\d*_conference|"
+    r"rlc|rlj|corl_?\d*|eacl\d*|acl_natbib)$")
+_USEPACKAGE_RE = re.compile(
+    r"\\(?:usepackage|RequirePackage)\s*(?:\[([^\]]*)\])?\s*\{([^}]*)\}")
+_BRACKETS = {"round": ("(", ")"), "square": ("[", "]"), "curly": ("{", "}"),
+             "angle": ("<", ">")}
+#: natbib's built-in ``\bibstyle@<name>`` presets, applied for a
+#: ``\bibliographystyle{<name>}`` unless punctuation was chosen explicitly:
+#: (open, close, citation separator, mode, author-year sep, year-year sep)
+_AY = ("(", ")", ";", "a", ",", ",")
+_PLAIN = ("[", "]", ",", "n", "", ",")
+_PLAINNAT = ("[", "]", ",", "a", ",", ",")
+_NATBIB_PRESETS: dict[str, tuple[str, str, str, str, str, str]] = {
+    "chicago": _AY, "copernicus": _AY, "egu": _AY, "egs": _AY, "pass": _AY, "anngeo": _AY,
+    "nlinproc": _AY, "named": ("[", "]", ";", "a", ",", ","),
+    "agu": ("[", "]", ";", "a", ",", ", "), "agsm": ("(", ")", ",", "a", "", ","),
+    "kluwer": ("(", ")", ",", "a", "", ","), "dcu": ("(", ")", ";", "a", ";", ","),
+    "aa": ("(", ")", ";", "a", "", ","), "cospar": ("/", "/", ",", "n", "", ""),
+    "esa": ("(Ref. ", ")", ",", "n", "", ""), "nature": ("", "", ",", "n", "", ","),
+    "plain": _PLAIN, "alpha": _PLAIN, "abbrv": _PLAIN, "unsrt": _PLAIN,
+    "plainnat": _PLAINNAT, "abbrvnat": _PLAINNAT, "unsrtnat": _PLAINNAT,
+}
+#: package options that choose the punctuation and so switch the presets off
+_NATBIB_EXPLICIT = {"round", "square", "angle", "curly", "comma", "semicolon", "colon",
+                    "numbers", "super", "nobibstyle"}
+
+
+def _natbib_value(value: str) -> str:
+    return value.strip().strip("{}").replace("~", " ").replace("\\ ", " ")
+
+
+def _natbib_setup(source: str, base_dir: str) -> CitePunct:
+    """How natbib punctuates citations in this document: whether it is loaded
+    (directly, or by a conference style file), its package options
+    (``round``/``square``, ``comma``/``semicolon``, ``numbers``),
+    ``\\bibpunct`` / ``\\setcitestyle`` / ``\\citestyle``, and the preset natbib
+    applies for the ``\\bibliographystyle`` when none of those chose."""
+    punct = CitePunct()
+    options: list[str] = []
+    texts: list[str] = []  # local style files first, the document last
+
+    def scan(text: str, depth: int = 0) -> None:
+        for m in re.finditer(r"\\PassOptionsToPackage\s*\{([^}]*)\}\s*\{natbib\}", text):
+            options.extend(o.strip() for o in m.group(1).split(","))
+        for m in _USEPACKAGE_RE.finditer(text):
+            for name in (n.strip() for n in m.group(2).split(",")):
+                if name == "natbib":
+                    punct.natbib = True
+                    options.extend(o.strip() for o in (m.group(1) or "").split(","))
+                elif _NATBIB_STYLES.match(name):
+                    punct.natbib = True
+                elif name == "apalike":  # apalike.sty: "(Jones, 1990; ...)", no natbib
+                    punct.plain_open, punct.plain_close, punct.plain_sep = "(", ")", "; "
+                if depth == 0 and name not in ("natbib", ""):
+                    path = os.path.join(base_dir, name + ".sty")
+                    if os.path.isfile(path):  # a local style file may load natbib
+                        try:
+                            with open(path, encoding="utf-8", errors="replace") as fh:
+                                local = strip_comments(fh.read())
+                        except OSError:
+                            continue
+                        texts.append(local)
+                        scan(local, depth + 1)
+
+    scan(source)
+    texts.append(source)
+    preset = True  # the \bibstyle@<name> hook is live
+    # \ProcessOptions runs the options in natbib's declaration order: numbers,
+    # super, authoryear, then the punctuation ones
+    order = ["numbers", "super", "authoryear"]
+    for opt in sorted(options, key=lambda o: order.index(o) if o in order else len(order)):
+        if opt in _BRACKETS:
+            punct.open, punct.close = _BRACKETS[opt]
+        elif opt == "comma":
+            punct.sep = ", "
+        elif opt in ("semicolon", "colon"):
+            punct.sep = "; "
+        elif opt == "numbers":
+            punct.numbers, punct.sep = True, ", "
+            punct.open, punct.close = "[", "]"
+        elif opt == "super":
+            punct.numbers = True
+        elif opt == "authoryear":
+            punct.numbers, punct.sep = False, "; "
+            punct.open, punct.close = "(", ")"
+            preset = True
+        elif opt == "bibstyle":
+            preset = True
+        if opt in _NATBIB_EXPLICIT:
+            preset = False
+
+    def apply(spec: tuple[str, str, str, str, str, str]) -> None:
+        punct.open, punct.close = spec[0], spec[1]
+        punct.sep = spec[2] + " "
+        punct.numbers = spec[3] in ("n", "s")
+        punct.aysep, punct.yysep = spec[4], spec[5]
+
+    for text in texts:
+        for m in re.finditer(
+                r"\\(setcitestyle|citestyle)\s*\{((?:[^{}]|\{[^{}]*\})*)\}|\\bibpunct\s*"
+                r"(?:\[[^\]]*\])?\s*" + r"\{([^{}]*)\}\s*" * 6, text):
+            punct.natbib = True
+            preset = False
+            if m.group(1) is None:
+                apply((m.group(3), m.group(4), m.group(5).strip(), m.group(6).strip(),
+                       _natbib_value(m.group(7)), _natbib_value(m.group(8))))
+            elif m.group(1) == "citestyle":
+                if m.group(2).strip() in _NATBIB_PRESETS:
+                    apply(_NATBIB_PRESETS[m.group(2).strip()])
+            else:
+                for part in re.split(r",(?![^{]*\})", m.group(2)):
+                    key, eq, value = part.strip().partition("=")
+                    key, value = key.strip(), _natbib_value(value)
+                    if not eq:
+                        if key in _BRACKETS:
+                            punct.open, punct.close = _BRACKETS[key]
+                        elif key == "comma":
+                            punct.sep = ", "
+                        elif key in ("semicolon", "colon"):
+                            punct.sep = "; "
+                        elif key in ("numbers", "super"):
+                            punct.numbers = True
+                        elif key == "authoryear":
+                            punct.numbers = False
+                    elif key == "open":
+                        punct.open = value
+                    elif key == "close":
+                        punct.close = value
+                    elif key == "citesep":
+                        punct.sep = value + " "
+                    elif key == "aysep":
+                        punct.aysep = value
+                    elif key == "yysep":
+                        punct.yysep = value
+    style = re.search(r"\\bibliographystyle\s*\{([^{}]*)\}", source)
+    name = style.group(1).strip() if style else ""
+    if preset and punct.natbib and name in _NATBIB_PRESETS:
+        apply(_NATBIB_PRESETS[name])
+        if name in ("agsm", "kluwer"):
+            punct.and_word = "&"  # these presets set \harvardand to "&"
+    return punct
+
+
 def _collect_bib_resources(preamble: str, builder: _Builder) -> None:
     """Pick up biblatex ``\\addbibresource{file.bib}`` declared in the preamble."""
     for m in re.finditer(r"\\addbibresource(?:\[[^\]]*\])?\{([^}]*)\}", preamble):
@@ -3908,13 +4253,18 @@ def _resolve_bibliography(
 
     # A .bbl (BibTeX's formatted .bst output) is authoritative -- prefer it over
     # the heuristic .bib->CSL rendering when present.
-    bbl_items = _load_bbl(base_dir) if builder.bib_files else {}
+    punct = builder.cite_punct
+    bbl_items = _load_bbl(base_dir, punct.and_word) if builder.bib_files else {}
     if bbl_items:
-        from ..bib.bbl import bbl_style
+        from ..bib.bbl import bbl_style, natbib_reads_labels
 
         bbl_items.update(builder.thebib_items)
+        if punct.natbib:
+            natbib_reads_labels(bbl_items)
+        # natbib's own labels in the .bbl mean natbib formats the citations
+        punct.natbib = punct.natbib or bbl_style(bbl_items) == "author-year"
         resolve_citations(doc, bbl_items, bbl_style(bbl_items), report,
-                          csl_path=csl_path, nocite_keys=nocite)
+                          csl_path=csl_path, nocite_keys=nocite, punct=punct)
         report.info("\\bibliography", "used the .bbl (formatted .bst output)")
         return
 
@@ -3932,11 +4282,13 @@ def _resolve_bibliography(
     items.update(builder.thebib_items)
 
     if items or builder.bib_files or builder.thebib_items or nocite:
+        if any("_short" in it.csl_fields for it in items.values()):
+            style, punct.natbib = "author-year", True  # natbib \bibitem labels
         resolve_citations(doc, items, style, report,
-                          csl_path=csl_path, nocite_keys=nocite)
+                          csl_path=csl_path, nocite_keys=nocite, punct=punct)
 
 
-def _load_bbl(base_dir: str) -> dict[str, ir.CSLItem]:
+def _load_bbl(base_dir: str, harvard_and: str = "and") -> dict[str, ir.CSLItem]:
     """Find and parse a single ``.bbl`` in ``base_dir`` (if exactly one)."""
     import glob
 
@@ -3947,6 +4299,6 @@ def _load_bbl(base_dir: str) -> dict[str, ir.CSLItem]:
         return {}
     try:
         with open(bbls[0], encoding="utf-8") as fh:
-            return parse_bbl(fh.read())
+            return parse_bbl(fh.read(), harvard_and)
     except OSError:
         return {}

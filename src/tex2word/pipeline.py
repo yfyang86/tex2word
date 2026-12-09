@@ -37,7 +37,7 @@ def convert_source(
     reference_doc: str | None = None,
     language: str | None = None,
 ) -> ConversionResult:
-    """Convert a LaTeX string to a ``.docx`` (bytes) + IR + report.
+    r"""Convert a LaTeX string to a ``.docx`` (bytes) + IR + report.
 
     When ``embed_manifest`` is set (default), the IR is persisted as a custom
     part inside the ``.docx`` to support round-tripping. With
