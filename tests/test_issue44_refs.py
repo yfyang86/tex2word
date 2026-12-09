@@ -45,7 +45,8 @@ def test_cite_and_ref_in_table_cell(tmp_path):
         tmp_path,
     )
     text = _text(r.docx)
-    assert "Tversky & Kahneman (1991)" in text.replace("&amp;", "&")
+    # plainnat spells out "and"; natbib's preset for it uses square brackets
+    assert "Tversky and Kahneman [1991]" in text
     assert "tk1991" not in text
     assert not _unresolved(r)
 
@@ -61,7 +62,7 @@ def test_cite_in_theorem_and_captions(tmp_path):
     )
     text = _text(r.docx).replace("&amp;", "&")
     assert "tk1991" not in text
-    assert text.count("Tversky & Kahneman") >= 3
+    assert text.count("Tversky and Kahneman") >= 3
 
 
 def test_cite_and_ref_in_colored_and_sized_spans(tmp_path):

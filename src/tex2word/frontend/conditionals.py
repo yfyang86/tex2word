@@ -57,6 +57,28 @@ _DEF_RE = re.compile(
     + _CS + ")"
 )
 _TOKEN_RE = re.compile(r"\\(" + _CS + ")")
+#: \ifnum between two literal integers (\ifnum0=1, \ifnum 1 > 0)
+_SKIP_EOL_RE = re.compile(r"[ \t]*\n?")
+_IFNUM_RE = re.compile(r"\s*(-?\d+)\s*([<=>])\s*(-?\d+)(?:[ \t]|\\relax\b)?")
+
+
+def _if_chars(s: str, j: int) -> tuple[bool, int] | None:
+    """``\\if`` on two literal character tokens: ``\\if00`` is true, ``\\if01``
+    false, and so is the comment-out idiom ``\\if0`` + newline (0 against a
+    space) or ``\\if0\\command``. None when the tokens are not literal."""
+    while j < len(s) and s[j] in " \t":
+        j += 1
+    if j >= len(s) or not s[j].isalnum():
+        return None
+    first = s[j]
+    nxt = s[j + 1] if j + 1 < len(s) else "\n"
+    if nxt.isalnum():
+        return first == nxt, j + 2
+    if nxt in " \t\n":  # a space token: never equal to a letter or digit
+        return False, j + 1
+    if nxt == "\\" and first.isdigit():  # \if0\begin{...}: a control sequence
+        return False, j + 1
+    return None
 
 
 def resolve_conditionals(source: str, base_dir: str = ".") -> str:
@@ -243,6 +265,18 @@ class _Resolver:
             if not m:
                 return None
             value, cond_end = self._is_defined(m.group(1)), m.end()
+        elif name == "if":
+            got = _if_chars(s, j)
+            if got is None:
+                return None
+            value, cond_end = got
+        elif name == "ifnum":
+            m = _IFNUM_RE.match(s, j)
+            if not m:
+                return None
+            a, rel, b = int(m.group(1)), m.group(2), int(m.group(3))
+            value = a < b if rel == "<" else a > b if rel == ">" else a == b
+            cond_end = m.end()
         elif name == "ifcsname":
             m = re.compile(r"\s*(" + _CS + r")\s*\\endcsname").match(s, j)
             if not m:
@@ -262,6 +296,10 @@ class _Resolver:
             chosen = s[cond_end:else_at[0]] if else_at else s[cond_end:fi_start]
         else:
             chosen = s[else_at[1]:fi_start] if else_at else ""
+        if not chosen.strip():
+            # TeX skips the blanks and the line end after ``\\fi``; keeping them
+            # would turn the two line ends around a skipped block into a \\par
+            fi_end = _SKIP_EOL_RE.match(s, fi_end).end()  # type: ignore[union-attr]
         return self._scan(chosen), fi_end
 
     # -- tests ----------------------------------------------------------------- #

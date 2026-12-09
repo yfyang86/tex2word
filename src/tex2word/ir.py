@@ -48,7 +48,7 @@ EmphasisKind = Literal[
     "italic", "bold", "underline", "smallcaps", "typewriter", "superscript",
     "subscript", "strike", "highlight",
 ]
-CiteMode = Literal["paren", "text", "foot", "author", "year", "num"]
+CiteMode = Literal["paren", "text", "foot", "author", "year", "num", "alp", "alt", "yearpar"]
 RefKind = Literal[
     "generic", "equation", "figure", "table", "section", "theorem", "page", "name",
     "listitem", "listing", "subref",
@@ -105,6 +105,10 @@ class Cite(Node):
     suffix: str | None = None
     #: formatted in-text marker, filled by the citation pass (Sprint 5).
     rendered: str | None = None
+    #: a bare ``\\cite``: textual under natbib's author-year mode, else as \\citep
+    bare: bool = False
+    #: starred form (``\\citet*``): the full author list
+    full: bool = False
 
 
 @dataclass

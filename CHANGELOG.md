@@ -7,6 +7,85 @@ to editable Word (`.docx`) with native OMML math and live fields; see
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.3.0 — a real paper, end to end (arXiv:2405.06394)
+
+An ICLR-style paper converted with 98% of its formulas native (3 of 195 fell
+back without the optional MathML package), 14 warnings, and every citation
+printed as its raw `.bbl` label. It now converts with **193 of 193 formulas as
+native OMML and no warnings** (the other two are in a block the paper
+comments out with `\if0`, which is now skipped), and the numbers of every
+figure, table, section and equation reference match the PDF. Each fix below
+was checked against pdfLaTeX.
+
+The paper then seeded [texprobe](https://github.com/yfyang86/texprobe): its
+constructs, with every word of the text replaced by a placeholder, became
+**124 probes**, each compiled by LaTeX. They found four more bugs (equations
+beside a figure's image, `{\sum_i}` in braces, a heading command inside a
+box, `\label` inside `\caption{…}`); 1.2.0 fails 5 of the probes, this version
+none. The probes are now part of the test suite
+(`tests/test_arxiv_corpus.py`). The synthetic-probe baseline drops from 115
+to 43 known failures (the 72 `\citealp` probes).
+
+### Fixed
+
+- **Math is native OMML without the MathML package.**
+  - `\textcolor`, `\color`, `\mathcolor` in formulas colour the runs (named
+    colours, `[HTML]`/`[rgb]` models, `!` mixes, colours the document defines);
+    `\colorbox` keeps its content.
+  - `\/`, `\allowbreak`, `\nobreak`, `\relax` print nothing; `~` is a space,
+    not a tilde.
+  - amsmath's capital accents (`\Bar`, `\Hat`, `\Tilde`, `\Vec`, `\Dot`, …).
+  - A font or colour command reaches the whole group: `\mathbf{x_{T+1}}` is
+    bold in the subscript too.
+  - `{\sum_{i}} e_i`: the operand after the braces belongs to the sum (it
+    was an empty box in Word).
+- **natbib citations** follow natbib, not the label in the `.bbl`.
+  - A `.bbl` label `Short(Year)Long` is split; `\citep` prints
+    "(Weston et al., 2014; Bengio, 2013)", not "Weston et al.(2014)Weston,
+    Chopra, and Bordes". chicago's `\citeauthoryear`, harvard's
+    `\harvarditem`, astron's and named's labels are read too, and apalike's
+    "Jones et al., 1990" when natbib is loaded.
+  - `\citealp`, `\citealt`, `\citeyearpar`, starred forms (full author
+    list), `\citeauthor`/`\citeyear` with several keys.
+  - `\cite` is textual in author-year mode ("Bengio (2013)") and
+    parenthetical once it has an optional argument.
+  - Notes: `\citet[see][p. 3]{a,b}` repeats the pre-note per work; same
+    authors share the name ("2004a,b", "2004a, 2005").
+  - Punctuation: package options (`round`, `square`, `comma`, `numbers`, …),
+    `\setcitestyle`, `\bibpunct`, `\citestyle`, also when a local style file
+    sets them, and natbib's presets for the bibliography style when none of
+    those chose (plainnat → "[Jones et al., 1990, Smith, 1991]", agsm →
+    "(Jones et al. 1990, Smith 1991)", plain → numbers).
+  - Numeric mode: `\citet` names the authors ("Jones et al. [3]"), works of
+    the same authors share the name ("[2, 3]").
+- **Reference lists**: a `.bbl` or `thebibliography` prints every entry it
+  holds and numbers them by position (uncited entries were dropped and the
+  rest renumbered). `\penalty0` prints nothing, `\url{…}` has no angle
+  brackets, "2004a" has no space before the letter.
+- **`\label` inside `\caption{…}`** names its own float. It was bound to
+  the float before it, so `\ref` printed the previous number.
+- **A figure with images in one table row and their captions in the next**
+  pairs them in order (the first caption went to the last image).
+- **A figure with an image and equations (or a table) beside it** keeps
+  both; the equations were dropped.
+- **`\if0 … \fi`** (a common way to comment a block out) is skipped, as are
+  `\if` on two literal characters and `\ifnum` on literal numbers. A removed
+  block no longer leaves a paragraph break behind.
+- **NFSS font selection**: `\usefont{enc}{fam}{b}{n}`, `\fontseries`,
+  `\fontshape` become bold/italic/small caps; `\hfil` and other glue print
+  nothing.
+- **`\@title`, `\@author`, `\@date`** used in the body (through
+  `\let\mytitle\@title`) print what `\title{…}` stored.
+- **The title block has no date** when the conference style's `\maketitle`
+  prints none (ICLR, ICML, NeurIPS, ACL, … or a local style file).
+- **A heading command inside a box or a box title** (`\paragraph` in a
+  `\parbox`) prints its title in bold instead of leaking as LaTeX.
+
+### Changed
+
+- `\usepackage[authoryear]{natbib}` with `plainnat` prints square brackets
+  and commas, as LaTeX does (it printed "(Knuth, 1984)").
+
 ## 1.2.0 — what the TeX oracle found (issues #47–#54)
 
 [texprobe](https://github.com/yfyang86/texprobe) builds every synthetic probe

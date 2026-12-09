@@ -33,6 +33,7 @@ _HP_SIZE_CMD = {
 _CITE_CMD = {
     "paren": "citep", "text": "citet", "foot": "footcite",
     "author": "citeauthor", "year": "citeyear", "num": "citenum",
+    "alp": "citealp", "alt": "citealt", "yearpar": "citeyearpar",
 }
 _SPECIALS = re.compile(r"([&%$#_{}])")
 # BCP-47 -> babel option (for the round-trip preamble); common languages.

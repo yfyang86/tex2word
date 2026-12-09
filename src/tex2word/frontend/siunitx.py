@@ -124,7 +124,7 @@ def configure(options: dict[str, str] | None = None) -> None:
 
 def _separator(value: str) -> str:
     v = value.strip(" ")  # not str.strip(): the thin space is the default separator
-    return {"\\,": THIN, "\\thinspace": THIN, "~": "\u00a0", "\\ ": " ", "\;": " ",
+    return {"\\,": THIN, "\\thinspace": THIN, "~": "\u00a0", "\\ ": " ", "\\;": " ",
             "\\:": " ", "\\quad": " ", "": ""}.get(v, v)
 
 

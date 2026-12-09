@@ -68,7 +68,8 @@ _LONE_OPERATORS = frozenset("+\u2212±∓×·⋅∗*/")
 
 
 def _run(
-    text: str, *, upright: bool = False, bold: bool = False, script: str | None = None
+    text: str, *, upright: bool = False, bold: bool = False, script: str | None = None,
+    color: str | None = None,
 ) -> _Element:
     # Digits, brackets and binary +/− are upright in math anyway; marked as
     # normal text (m:nor) they lose Word's operator spacing and LibreOffice shows
@@ -87,6 +88,8 @@ def _run(
             sub(rpr, "m:sty", **{"m:val": "b"})
         elif script:
             sub(rpr, "m:sty", **{"m:val": "p"})
+    if color:  # WordprocessingML run properties follow m:rPr in a math run
+        sub(sub(r, "w:rPr"), "w:color", **{"w:val": color})
     t = sub(r, "m:t")
     t.text = xml_safe(text)
     preserve_space(t)
@@ -103,7 +106,8 @@ def _emit(node: L.MNode) -> list[_Element]:
     if isinstance(node, L.Lit):
         if node.text == "":
             return []
-        return [_run(node.text, upright=node.upright, bold=node.bold, script=node.script)]
+        return [_run(node.text, upright=node.upright, bold=node.bold, script=node.script,
+                     color=node.color)]
     if isinstance(node, L.Row):
         out: list[_Element] = []
         for item in node.items:
@@ -144,6 +148,8 @@ def _lone_operator(node: L.MNode) -> _Element | None:
     sub(rpr, "m:nor")
     if node.bold:
         sub(rpr, "m:sty", **{"m:val": "b"})
+    if node.color:
+        sub(sub(r, "w:rPr"), "w:color", **{"w:val": node.color})
     t = sub(r, "m:t")
     t.text = node.text
     preserve_space(t)

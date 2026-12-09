@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from conftest import NS, document_root
 
 from tex2word import convert_file
@@ -40,7 +42,10 @@ def test_parse_bbl_numeric():
 
 def test_parse_bbl_author_year():
     items = parse_bbl(AUTHORYEAR_BBL)
-    assert items["einstein1905"].csl_fields["_label"] == "Einstein(1905)"
+    # a natbib label is split into its parts; the raw label is never printed
+    fields = items["einstein1905"].csl_fields
+    assert (fields["_short"], fields["_year"]) == ("Einstein", "1905")
+    assert "_label" not in fields
     assert bbl_style(items) == "author-year"
 
 
@@ -74,7 +79,8 @@ def test_bbl_author_year_uses_labels(tmp_path):
     text = " ".join(
         t.text or "" for t in document_root(result.docx).xpath("//w:t", namespaces=NS)
     )
-    assert "Einstein(1905)" in text  # the .bbl label, not [1]
+    # natbib formats the label's author and year; never the raw "Einstein(1905)"
+    assert "Einstein (1905)" in re.sub(r"\s+", " ", text) and "Einstein(1905)" not in text
     # author-year bibliography has no [n] prefix
     refs = [
         " ".join(p.xpath(".//w:t/text()", namespaces=NS))
